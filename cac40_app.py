@@ -139,11 +139,12 @@ def clore(nom, pos, date_sortie, prix_sortie, motif):
     }
 
 
-def backtest(montant, capital, stop_pct, objectif_pct, noms):
+def backtest(montant, capital, stop_pct, objectif_pct, duree_max, noms):
     """Portefeuille limité à capital // montant positions en même temps.
     Achat à l'ouverture du lendemain d'un RSI < 40 (RSI le plus bas d'abord si
     plus de signaux que de places), vente à l'ouverture du lendemain d'une
-    clôture sous le stop, d'une clôture à +objectif % ou d'un RSI > 70.
+    clôture sous le stop, d'une clôture à +objectif %, d'un RSI > 70 ou
+    après duree_max jours de bourse de détention (0 = pas de limite).
     Frais fixes par ordre."""
     donnees = charger_cours()
     cours, ouvertures = donnees["Close"], donnees["Open"]
@@ -171,6 +172,8 @@ def backtest(montant, capital, stop_pct, objectif_pct, noms):
                 motif = "Objectif"
             elif not pd.isna(rs) and rs > RSI_VENTE:
                 motif = "RSI > 70"
+            elif duree_max > 0 and (i + 1 - pos["idx"]) >= duree_max:
+                motif = "Durée max"
             if motif:
                 trades.append(clore(nom, pos, suiv, prix_suiv, motif))
                 del positions[nom]
@@ -191,7 +194,7 @@ def backtest(montant, capital, stop_pct, objectif_pct, noms):
                 qte = int(montant // prix_suiv)
                 if qte <= 0:
                     continue
-                positions[nom] = {"qte": qte, "prix": prix_suiv, "date": suiv}
+                positions[nom] = {"qte": qte, "prix": prix_suiv, "date": suiv, "idx": i + 1}
                 libres -= 1
 
     for nom, pos in positions.items():
@@ -226,6 +229,7 @@ def resume(bt, engage, annees):
         "Durée moy. (j)": round(clos["Durée (j)"].mean()),
         "Sorties objectif (%)": round((clos["Motif"] == "Objectif").mean() * 100),
         "Sorties stop (%)": round((clos["Motif"] == "Stop").mean() * 100),
+        "Sorties durée (%)": round((clos["Motif"] == "Durée max").mean() * 100),
         "Frais (€)": round(len(clos) * 2 * FRAIS_ORDRE),
     }
 
@@ -250,6 +254,11 @@ objectif_pct = st.number_input(
 stop_pct = st.number_input(
     "Stop (%) : vente si la clôture passe sous le prix d'achat − ce %. 0 = pas de stop",
     min_value=0.0, max_value=30.0, value=6.0, step=1.0,
+)
+duree_max = st.number_input(
+    "Durée maximale de détention (jours de bourse) : vente systématique passé ce délai. "
+    "5 = 1 semaine, 21 = 1 mois. 0 = pas de limite",
+    min_value=0, max_value=250, value=0, step=1,
 )
 max_pos = max(int(capital // montant), 1)
 frais_ar = 2 * FRAIS_ORDRE
@@ -290,7 +299,7 @@ top10 = st.checkbox("Limiter aux 10 plus grosses capitalisations")
 if st.button("Lancer le backtest", use_container_width=True):
     with st.spinner("Calcul en cours…"):
         noms = TOP10 if top10 else list(ACTIONS)
-        st.session_state["backtest"] = backtest(montant, capital, stop_pct, objectif_pct, noms)
+        st.session_state["backtest"] = backtest(montant, capital, stop_pct, objectif_pct, duree_max, noms)
         st.session_state["bt_capital"] = max_pos * montant
 
 if "backtest" in st.session_state:
@@ -316,8 +325,9 @@ if "backtest" in st.session_state:
             c2.metric("Sorties à l'objectif", f"{(clos['Motif'] == 'Objectif').mean() * 100:.0f} %")
             c1.metric("Sorties au stop", f"{(clos['Motif'] == 'Stop').mean() * 100:.0f} %")
             c2.metric("Sorties RSI > 70", f"{(clos['Motif'] == 'RSI > 70').mean() * 100:.0f} %")
-            c1.metric("Meilleur trade", f"{clos['Gain (%)'].max():.1f} %")
-            c2.metric("Pire trade", f"{clos['Gain (%)'].min():.1f} %")
+            c1.metric("Sorties durée max", f"{(clos['Motif'] == 'Durée max').mean() * 100:.0f} %")
+            c2.metric("Meilleur trade", f"{clos['Gain (%)'].max():.1f} %")
+            c1.metric("Pire trade", f"{clos['Gain (%)'].min():.1f} %")
             if achat_garde is not None:
                 st.caption(
                     f"Pour comparer : acheter et garder toutes les valeurs à parts égales "
@@ -342,7 +352,7 @@ if st.button("Comparer les objectifs 0 / 4 / 5 / 6 %", use_container_width=True)
         noms = TOP10 if top10 else list(ACTIONS)
         lignes = []
         for obj in [0, 4, 5, 6]:
-            bt_c, mp, _, an = backtest(montant, capital, stop_pct, obj, noms)
+            bt_c, mp, _, an = backtest(montant, capital, stop_pct, obj, duree_max, noms)
             res = resume(bt_c, mp * montant, an) if not bt_c.empty else None
             if res:
                 lignes.append({"Objectif (%)": obj, **res})
@@ -354,3 +364,35 @@ if "comparaison" in st.session_state:
         st.info("Aucun trade clôturé avec ces règles.")
     else:
         st.dataframe(comp, use_container_width=True, hide_index=True)
+
+
+st.subheader("Comparer les durées de détention")
+st.caption(
+    "Avec ton stop actuel puis sans stop, pour une vente systématique après "
+    "aucune limite / 1 semaine / 2 semaines / 1 mois. L'objectif de vente et le RSI > 70 restent actifs."
+)
+if st.button("Comparer les durées 0 / 5 / 10 / 21 jours", use_container_width=True):
+    with st.spinner("Calcul en cours…"):
+        noms = TOP10 if top10 else list(ACTIONS)
+        lignes = []
+        stops = [stop_pct, 0.0] if stop_pct > 0 else [0.0]
+        for st_val in stops:
+            for duree in [0, 5, 10, 21]:
+                bt_c, mp, _, an = backtest(montant, capital, st_val, objectif_pct, duree, noms)
+                res = resume(bt_c, mp * montant, an) if not bt_c.empty else None
+                if res:
+                    lignes.append(
+                        {
+                            "Stop (%)": st_val,
+                            "Durée max (j)": duree,
+                            **res,
+                        }
+                    )
+        st.session_state["comparaison_durees"] = pd.DataFrame(lignes)
+
+if "comparaison_durees" in st.session_state:
+    comp_d = st.session_state["comparaison_durees"]
+    if comp_d.empty:
+        st.info("Aucun trade clôturé avec ces règles.")
+    else:
+        st.dataframe(comp_d, use_container_width=True, hide_index=True)

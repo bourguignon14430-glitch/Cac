@@ -12,11 +12,15 @@ TICKERS = [
 ]
 
 
-def run_backtest(data, close, ok, n, hold, lookback, target, stop, fee, first):
+def run_backtest(data, close, ok, n, hold, lookback, target, stop,
+                 fee_pct, fee_eur, capital, first):
     """Un trade tous les `hold` jours de bourse. Achat à l'ouverture, stop vérifié
-    avant l'objectif. Les lignes sans signal restent en liquidités."""
+    avant l'objectif. Le capital est réinvesti à chaque période (en euros), réparti
+    en `n` lignes égales. Une ligne sans signal reste en liquidités.
+    Frais par ordre = forfait en euros + pourcentage du montant."""
     idx = close.index
     rows = []
+    cap = float(capital)
     i0 = first
     while i0 + hold <= len(idx):
         sig = i0 - 1
@@ -24,7 +28,8 @@ def run_backtest(data, close, ok, n, hold, lookback, target, stop, fee, first):
         m = m[ok.iloc[sig].reindex(m.index).fillna(False).astype(bool)]
         chosen = list(m.nlargest(n).index)
         days = list(idx[i0:i0 + hold])
-        rets, labels = [], []
+        stake = cap / n
+        pnl, fees, labels = 0.0, 0.0, []
         for t in chosen:
             d = data[t].reindex(days).dropna(subset=["Open", "High", "Low", "Close"])
             if d.empty:
@@ -38,13 +43,21 @@ def run_backtest(data, close, ok, n, hold, lookback, target, stop, fee, first):
                 if r["High"] >= entry * (1 + target):
                     exit_px, how = entry * (1 + target), "objectif"
                     break
-            rets.append((exit_px / entry) * (1 - fee) / (1 + fee) - 1)
+            ratio = exit_px / entry
+            fee_buy = fee_eur + fee_pct * stake
+            fee_sell = fee_eur + fee_pct * stake * ratio
+            pnl += stake * (ratio - 1) - fee_buy - fee_sell
+            fees += fee_buy + fee_sell
             labels.append((t, how))
+        net = pnl / cap
+        cap += pnl
         rows.append({
             "Debut": days[0],
             "Fin": days[-1],
             "Actions": ", ".join(f"{t} ({h})" for t, h in labels) if labels else "aucune (liquidités)",
-            "Net %": round(sum(rets) / n * 100, 2),
+            "Net %": round(net * 100, 2),
+            "Frais (€)": round(fees, 2),
+            "Capital (€)": round(cap, 2),
             "Ordres": len(labels) * 2,
             "Issues": [h for _, h in labels],
         })
@@ -52,7 +65,7 @@ def run_backtest(data, close, ok, n, hold, lookback, target, stop, fee, first):
     return pd.DataFrame(rows)
 
 
-st.set_page_config(page_title="CAC40 v2", layout="wide")
+st.set_page_config(page_title="CAC40 v3", layout="wide")
 st.title("CAC40 : sélection tous les 15 jours")
 st.caption("Outil d'aide à la décision, pas un conseil financier. "
            "Les performances passées ne garantissent rien.")
@@ -68,8 +81,10 @@ with st.sidebar:
     ma_days = st.slider("Moyenne mobile (jours)", 50, 250, 200, step=10)
     target = st.number_input("Objectif (%)", 1.0, 20.0, 3.0, step=0.5) / 100
     stop = st.number_input("Stop-loss (%)", 0.5, 20.0, 6.0, step=0.5) / 100
-    fee = st.number_input("Frais par ordre (%)", 0.0, 2.0, 0.5, step=0.05) / 100
+    fee_eur = st.number_input("Frais fixes par ordre (€)", 0.0, 50.0, 1.9, step=0.1)
+    fee_pct = st.number_input("Frais en % par ordre", 0.0, 2.0, 0.0, step=0.05) / 100
     capital = st.number_input("Capital (€)", 100, 1_000_000, 5000, step=500)
+
 
 @st.cache_data(ttl=3600, show_spinner="Téléchargement des cours...")
 def load(years):
@@ -85,6 +100,7 @@ def load(years):
                     d.index = d.index.tz_localize(None)
                 data[t] = d
     return data
+
 
 data = load(years)
 if not data:
@@ -111,6 +127,7 @@ with tab1:
     else:
         if len(picks) < n:
             st.info(f"Seulement {len(picks)} valeur(s) éligible(s) : le reste de la mise reste en liquidités.")
+        stake = capital / n
         rows = []
         for t in picks.index:
             px = close[t].iloc[-1]
@@ -120,7 +137,8 @@ with tab1:
                 "Momentum %": round(picks[t] * 100, 1),
                 "Prix objectif": round(px * (1 + target), 2),
                 "Prix stop": round(px * (1 - stop), 2),
-                "Mise (€)": round(capital / n),
+                "Mise (€)": round(stake),
+                "Frais A/R (€)": round(2 * (fee_eur + fee_pct * stake), 2),
             })
         st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
         st.caption(f"Garde ces positions jusqu'à l'objectif, le stop, ou {hold} jours de bourse. "
@@ -139,12 +157,13 @@ with tab1:
 with tab2:
     first = (ma_days if use_ma else 0)
     first = max(first, lookback) + 1
-    bt = run_backtest(data, close, ok, n, hold, lookback, target, stop, fee, first)
+    bt = run_backtest(data, close, ok, n, hold, lookback, target, stop,
+                      fee_pct, fee_eur, capital, first)
     if bt.empty:
         st.info("Pas assez de données pour le backtest.")
     else:
         net = bt["Net %"] / 100
-        eq = (1 + net).cumprod()
+        eq = bt["Capital (€)"] / capital
         dd = (eq / eq.cummax() - 1).min()
         periods = len(bt)
         ann = eq.iloc[-1] ** (252 / (hold * periods)) - 1
@@ -152,15 +171,15 @@ with tab2:
 
         c1, c2, c3 = st.columns(3)
         c1.metric("Résultat total", f"{(eq.iloc[-1] - 1) * 100:.0f} %")
-        c2.metric("Capital final", f"{capital * eq.iloc[-1]:,.0f} €")
+        c2.metric("Capital final", f"{bt['Capital (€)'].iloc[-1]:,.0f} €")
         c3.metric("Par an (moyenne)", f"{ann * 100:.1f} %")
         c4, c5, c6 = st.columns(3)
         c4.metric("Pire baisse", f"{dd * 100:.0f} %")
         c5.metric("Périodes gagnantes", f"{(net > 0).mean() * 100:.0f} %")
-        c6.metric("Ordres passés", f"{int(bt['Ordres'].sum())}")
+        c6.metric("Frais payés", f"{bt['Frais (€)'].sum():,.0f} €")
         if len(issues):
             st.caption(
-                f"Sorties : objectif {int((issues == 'objectif').sum())}, "
+                f"{int(bt['Ordres'].sum())} ordres. Sorties : objectif {int((issues == 'objectif').sum())}, "
                 f"stop {int((issues == 'stop').sum())}, "
                 f"fin de période {int((issues == 'fin').sum())}.")
 
@@ -168,12 +187,12 @@ with tab2:
         bench = (1 + close.pct_change().mean(axis=1)).cumprod()
         base = bench.iloc[close.index.get_loc(bt["Debut"].iloc[0]) - 1]
         chart = pd.DataFrame({
-            "Stratégie (€)": capital * eq.values,
+            "Stratégie (€)": bt["Capital (€)"].values,
             "Référence : tout le CAC40 conservé (€)": capital * (bench.reindex(bt["Fin"]).values / base),
         }, index=pd.to_datetime(bt["Fin"]))
         st.line_chart(chart)
-        st.caption(f"{periods} périodes de {hold} jours de bourse, frais {fee * 100:.2f} % par ordre "
-                   "(achat et vente) inclus. Stop vérifié avant l'objectif en cas de doute. "
+        st.caption(f"{periods} périodes de {hold} jours de bourse. Frais par ordre : "
+                   f"{fee_eur:.2f} € + {fee_pct * 100:.2f} %. Stop vérifié avant l'objectif en cas de doute. "
                    "La référence ne tient pas compte des frais ni des dividendes.")
         st.dataframe(
             bt.drop(columns=["Issues"]).assign(

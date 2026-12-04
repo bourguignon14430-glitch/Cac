@@ -48,6 +48,12 @@ ACTIONS = {
     "Vinci": "DG.PA",
 }
 
+# Les 10 plus grosses capitalisations (pour restreindre l'univers)
+TOP10 = [
+    "LVMH", "Hermès", "TotalEnergies", "Sanofi", "Schneider Electric",
+    "Airbus", "L'Oréal", "Safran", "Air Liquide", "EssilorLuxottica",
+]
+
 RSI_ACHAT = 40
 RSI_VENTE = 70
 FRAIS_ORDRE = 1.90  # frais fixes par ordre (achat ou vente), en euros
@@ -68,10 +74,9 @@ def calcul_macd(cours):
 
 @st.cache_data(ttl=900)
 def charger_cours():
-    donnees = yf.download(
+    return yf.download(
         list(ACTIONS.values()), period="5y", auto_adjust=True, progress=False
     )
-    return donnees
 
 
 def decision(rsi):
@@ -85,10 +90,10 @@ def decision(rsi):
 def analyser(montant):
     cours = charger_cours()["Close"]
     lignes = []
-    st.session_state["manquantes"] = []
+    manquantes = []
     for nom, code in ACTIONS.items():
         if code not in cours.columns or len(cours[code].dropna()) < 200:
-            st.session_state["manquantes"].append(nom)
+            manquantes.append(nom)
             continue
         c = cours[code].dropna()
         rsi = calcul_rsi(c).iloc[-1]
@@ -97,20 +102,16 @@ def analyser(montant):
         mm200 = c.rolling(200).mean().iloc[-1]
         prix = c.iloc[-1]
         quantite = int(montant // prix)
-        if quantite > 0:
-            frais_total = 2 * FRAIS_ORDRE
-            seuil = round(prix + frais_total / quantite, 2)
-        else:
-            seuil = None
+        seuil = round(prix + 2 * FRAIS_ORDRE / quantite, 2) if quantite > 0 else None
         lignes.append(
             {
                 "Action": nom,
-                "Cours (€)": round(c.iloc[-1], 2),
+                "Cours (€)": round(prix, 2),
                 "RSI": round(rsi, 1),
                 "Momentum 10j (€)": round(momentum, 2),
                 "MACD": "Haussier" if macd.iloc[-1] > signal.iloc[-1] else "Baissier",
                 "Moy. 200j (€)": round(mm200, 2),
-                "Vs moy. 200j": "Au-dessus" if c.iloc[-1] > mm200 else "En dessous",
+                "Vs moy. 200j": "Au-dessus" if prix > mm200 else "En dessous",
                 "Quantité": quantite,
                 "Revente mini (€)": seuil,
                 "Décision": decision(rsi),
@@ -119,7 +120,7 @@ def analyser(montant):
     df = pd.DataFrame(lignes)
     if not df.empty:
         df = df.sort_values("RSI").reset_index(drop=True)
-    return df
+    return df, manquantes
 
 
 def clore(nom, pos, date_sortie, prix_sortie, motif):
@@ -136,56 +137,75 @@ def clore(nom, pos, date_sortie, prix_sortie, motif):
     }
 
 
-def backtest(montant, stop_pct):
-    """Achat à l'ouverture du lendemain d'un RSI < 40, vente à l'ouverture du
-    lendemain d'un RSI > 70 ou d'une clôture sous le stop. Frais fixes par ordre."""
+def backtest(montant, capital, stop_pct, noms):
+    """Portefeuille limité à capital // montant positions en même temps.
+    Achat à l'ouverture du lendemain d'un RSI < 40 (RSI le plus bas d'abord si
+    plus de signaux que de places), vente à l'ouverture du lendemain d'un
+    RSI > 70 ou d'une clôture sous le stop. Frais fixes par ordre."""
     donnees = charger_cours()
     cours, ouvertures = donnees["Close"], donnees["Open"]
-    trades = []
-    for nom, code in ACTIONS.items():
-        if code not in cours.columns:
-            continue
-        d = pd.DataFrame({"c": cours[code], "o": ouvertures[code]}).dropna()
-        if len(d) < 60:
-            continue
-        r = calcul_rsi(d["c"])
-        position = None
-        for i in range(15, len(d) - 1):
-            date_suiv = d.index[i + 1]
-            prix_suiv = d["o"].iloc[i + 1]
-            if position is None:
-                if r.iloc[i] < RSI_ACHAT:
-                    qte = int(montant // prix_suiv)
-                    if qte > 0:
-                        position = {"qte": qte, "prix": prix_suiv, "date": date_suiv}
-            else:
-                motif = None
-                if stop_pct > 0 and d["c"].iloc[i] <= position["prix"] * (1 - stop_pct / 100):
-                    motif = "Stop"
-                elif r.iloc[i] > RSI_VENTE:
-                    motif = "RSI > 70"
-                if motif:
-                    trades.append(clore(nom, position, date_suiv, prix_suiv, motif))
-                    position = None
-        if position is not None:
-            trades.append(clore(nom, position, d.index[-1], d["c"].iloc[-1], "En cours"))
+    noms = [n for n in noms if ACTIONS[n] in cours.columns]
+    c = pd.DataFrame({n: cours[ACTIONS[n]] for n in noms})
+    o = pd.DataFrame({n: ouvertures[ACTIONS[n]] for n in noms})
+    r = pd.DataFrame({n: calcul_rsi(c[n].dropna()) for n in noms}).reindex(c.index)
+
+    max_pos = int(capital // montant)
+    dates = c.index
+    positions, trades = {}, []
+
+    for i in range(15, len(dates) - 1):
+        suiv = dates[i + 1]
+        sorties = set()
+        for nom, pos in list(positions.items()):
+            prix_suiv = o[nom].iloc[i + 1]
+            if pd.isna(prix_suiv):
+                continue
+            cl, rs = c[nom].iloc[i], r[nom].iloc[i]
+            motif = None
+            if stop_pct > 0 and not pd.isna(cl) and cl <= pos["prix"] * (1 - stop_pct / 100):
+                motif = "Stop"
+            elif not pd.isna(rs) and rs > RSI_VENTE:
+                motif = "RSI > 70"
+            if motif:
+                trades.append(clore(nom, pos, suiv, prix_suiv, motif))
+                del positions[nom]
+                sorties.add(nom)
+
+        libres = max_pos - len(positions)
+        if libres > 0:
+            ligne = r.iloc[i]
+            candidats = ligne[ligne < RSI_ACHAT].dropna().sort_values()
+            for nom in candidats.index:
+                if libres <= 0:
+                    break
+                if nom in positions or nom in sorties:
+                    continue
+                prix_suiv = o[nom].iloc[i + 1]
+                if pd.isna(prix_suiv) or prix_suiv <= 0:
+                    continue
+                qte = int(montant // prix_suiv)
+                if qte <= 0:
+                    continue
+                positions[nom] = {"qte": qte, "prix": prix_suiv, "date": suiv}
+                libres -= 1
+
+    for nom, pos in positions.items():
+        dernier = c[nom].dropna().iloc[-1]
+        trades.append(clore(nom, pos, dates[-1], dernier, "En cours"))
+
     df = pd.DataFrame(trades)
     if not df.empty:
         df = df.sort_values("Entrée").reset_index(drop=True)
-    return df
 
-
-def positions_simultanees(df):
-    evenements = []
-    for _, t in df.iterrows():
-        evenements.append((t["Entrée"], 1))
-        evenements.append((t["Sortie"], -1))
-    evenements.sort(key=lambda e: (e[0], e[1]))
-    courant = maxi = 0
-    for _, delta in evenements:
-        courant += delta
-        maxi = max(maxi, courant)
-    return maxi
+    # Comparaison : acheter et garder toutes les valeurs à parts égales
+    rendements = []
+    for n in noms:
+        s = c[n].dropna()
+        if len(s) > 16:
+            rendements.append(s.iloc[-1] / s.iloc[15] - 1)
+    achat_garde = sum(rendements) / len(rendements) * 100 if rendements else None
+    annees = (dates[-1] - dates[15]).days / 365
+    return df, max_pos, achat_garde, annees
 
 
 def couleur(valeur):
@@ -199,63 +219,57 @@ def couleur(valeur):
 st.title("CAC40 – 40 valeurs")
 st.caption(f"Acheter si RSI < {RSI_ACHAT} · Vendre si RSI > {RSI_VENTE} · sinon rien faire")
 
-montant = st.number_input(
-    "Montant investi par action (€)", min_value=100, value=1000, step=100
-)
-frais_aller_retour = 2 * FRAIS_ORDRE
+montant = st.number_input("Montant par action (€)", min_value=100, value=700, step=100)
+capital = st.number_input("Capital maximum mobilisé en même temps (€)", min_value=100, value=5000, step=500)
+max_pos = max(int(capital // montant), 1)
+frais_ar = 2 * FRAIS_ORDRE
 st.caption(
-    f"Frais : {FRAIS_ORDRE:.2f} € par ordre, soit {frais_aller_retour:.2f} € l'aller-retour "
-    f"({frais_aller_retour / montant * 100:.2f} % de {montant} €). "
-    "« Revente mini » = cours de revente à partir duquel tu couvres les frais."
+    f"{max_pos} positions au maximum en même temps. "
+    f"Frais : {FRAIS_ORDRE:.2f} € par ordre, soit {frais_ar:.2f} € l'aller-retour "
+    f"({frais_ar / montant * 100:.2f} % de {montant} €). "
+    "« Revente mini » = cours à partir duquel la revente couvre les frais."
 )
 
 if st.button("Voir les positions à prendre", type="primary", use_container_width=True):
     st.session_state["resultat"] = analyser(montant)
 
 if "resultat" in st.session_state:
-    df = st.session_state["resultat"]
+    df, manquantes = st.session_state["resultat"]
     if df.empty:
         st.error("Aucune donnée reçue de Yahoo Finance. Réessaie dans quelques minutes.")
     else:
-        for decision_voulue, titre in [
-            ("ACHETER", "À acheter"),
-            ("VENDRE", "À vendre (si tu les détiens)"),
-            ("RIEN FAIRE", "Rien à faire"),
-        ]:
-            noms = df.loc[df["Décision"] == decision_voulue, "Action"].tolist()
-            st.write(f"**{titre} :** " + (", ".join(noms) if noms else "aucune"))
-
-        if st.session_state.get("manquantes"):
-            st.warning(
-                "Pas de données pour : " + ", ".join(st.session_state["manquantes"])
-            )
-        st.dataframe(
-            df.style.map(couleur, subset=["Décision"]),
-            use_container_width=True,
-            hide_index=True,
+        a_acheter = df.loc[df["Décision"] == "ACHETER", "Action"].tolist()
+        st.write(
+            "**À acheter en priorité :** "
+            + (", ".join(a_acheter[:max_pos]) if a_acheter else "aucune")
         )
-        st.caption(
-            "Signaux indicatifs basés sur le RSI 14 jours. "
-            "Ils ne garantissent pas un gain."
-        )
-
+        if len(a_acheter) > max_pos:
+            st.write("**En attente (plus de signaux que de places) :** " + ", ".join(a_acheter[max_pos:]))
+        a_vendre = df.loc[df["Décision"] == "VENDRE", "Action"].tolist()
+        st.write("**À vendre (si tu les détiens) :** " + (", ".join(a_vendre) if a_vendre else "aucune"))
+        st.write(f"**Rien à faire :** {(df['Décision'] == 'RIEN FAIRE').sum()} valeurs")
+        if manquantes:
+            st.warning("Pas de données pour : " + ", ".join(manquantes))
+        st.dataframe(df.style.map(couleur, subset=["Décision"]), use_container_width=True, hide_index=True)
+        st.caption("Signaux indicatifs basés sur le RSI 14 jours. Ils ne garantissent pas un gain.")
 
 st.divider()
 st.subheader("Backtest sur 5 ans")
 stop_pct = st.number_input(
     "Stop (%) : vente si la clôture passe sous le prix d'achat − ce %. 0 = pas de stop",
-    min_value=0.0,
-    max_value=30.0,
-    value=6.0,
-    step=1.0,
+    min_value=0.0, max_value=30.0, value=6.0, step=1.0,
 )
+top10 = st.checkbox("Limiter aux 10 plus grosses capitalisations")
 
 if st.button("Lancer le backtest", use_container_width=True):
     with st.spinner("Calcul en cours…"):
-        st.session_state["backtest"] = backtest(montant, stop_pct)
+        noms = TOP10 if top10 else list(ACTIONS)
+        st.session_state["backtest"] = backtest(montant, capital, stop_pct, noms)
+        st.session_state["bt_capital"] = max_pos * montant
 
 if "backtest" in st.session_state:
-    bt = st.session_state["backtest"]
+    bt, bt_max_pos, achat_garde, annees = st.session_state["backtest"]
+    engage = st.session_state["bt_capital"]
     if bt.empty:
         st.info("Aucun trade sur la période avec ces règles.")
     else:
@@ -264,26 +278,30 @@ if "backtest" in st.session_state:
         if clos.empty:
             st.info("Aucun trade clôturé sur la période.")
         else:
+            total = clos["Gain (€)"].sum()
             c1, c2 = st.columns(2)
+            c1.metric("Gain total net (€)", f"{total:,.0f}".replace(",", " "))
+            c2.metric("Rendement par an sur le capital", f"{total / engage / annees * 100:.1f} %")
             c1.metric("Trades clôturés", len(clos))
-            c2.metric("Gain total net (€)", f"{clos['Gain (€)'].sum():,.0f}".replace(",", " "))
+            c2.metric("Frais totaux (€)", f"{len(clos) * 2 * FRAIS_ORDRE:,.0f}".replace(",", " "))
             c1.metric("Trades gagnants", f"{(clos['Gain (€)'] > 0).mean() * 100:.0f} %")
             c2.metric("Gain moyen / trade", f"{clos['Gain (%)'].mean():.2f} %")
             c1.metric("Durée moyenne", f"{clos['Durée (j)'].mean():.0f} jours")
             c2.metric("Sorties au stop", f"{(clos['Motif'] == 'Stop').mean() * 100:.0f} %")
             c1.metric("Meilleur trade", f"{clos['Gain (%)'].max():.1f} %")
             c2.metric("Pire trade", f"{clos['Gain (%)'].min():.1f} %")
+            if achat_garde is not None:
+                st.caption(
+                    f"Pour comparer : acheter et garder toutes les valeurs à parts égales "
+                    f"aurait donné environ {achat_garde / annees:.1f} % par an sur la même période "
+                    f"(composition actuelle du CAC40, donc légèrement flatteur)."
+                )
             st.caption(
-                f"Capital maximum mobilisé en même temps : "
-                f"{positions_simultanees(bt) * montant:,.0f} €".replace(",", " ")
-                + f" ({positions_simultanees(bt)} positions). "
-                f"Frais inclus : {FRAIS_ORDRE:.2f} € par ordre."
+                f"Au plus {bt_max_pos} positions en même temps, soit {engage:,.0f} € mobilisés au maximum. "
+                f"Frais inclus : {FRAIS_ORDRE:.2f} € par ordre.".replace(",", " ")
             )
         if en_cours:
             st.caption(f"{en_cours} position(s) encore ouverte(s), non comptées dans les statistiques.")
         with st.expander("Voir tous les trades"):
             st.dataframe(bt, use_container_width=True, hide_index=True)
-        st.caption(
-            "Test sur le passé avec les seuils RSI 40/70 : il ne garantit pas les résultats futurs. "
-            "Aucune limite de capital n'est appliquée."
-        )
+        st.caption("Test sur le passé : il ne garantit pas les résultats futurs.")

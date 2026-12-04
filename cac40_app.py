@@ -4,18 +4,48 @@ import yfinance as yf
 
 st.set_page_config(page_title="CAC40 – signaux", layout="centered")
 
-# 10 plus grosses capitalisations du CAC40 (modifiable : nom -> code Yahoo)
+# Les 40 valeurs du CAC40 (modifiable : nom -> code Yahoo)
 ACTIONS = {
-    "LVMH": "MC.PA",
+    "Accor": "AC.PA",
+    "Air Liquide": "AI.PA",
+    "Airbus": "AIR.PA",
+    "ArcelorMittal": "MT.PA",
+    "AXA": "CS.PA",
+    "BNP Paribas": "BNP.PA",
+    "Bouygues": "EN.PA",
+    "Bureau Veritas": "BVI.PA",
+    "Capgemini": "CAP.PA",
+    "Carrefour": "CA.PA",
+    "Crédit Agricole": "ACA.PA",
+    "Danone": "BN.PA",
+    "Dassault Systèmes": "DSY.PA",
+    "Eiffage": "FGR.PA",
+    "Engie": "ENGI.PA",
+    "EssilorLuxottica": "EL.PA",
+    "Eurofins": "ERF.PA",
     "Hermès": "RMS.PA",
-    "TotalEnergies": "TTE.PA",
+    "Kering": "KER.PA",
+    "Legrand": "LR.PA",
+    "L'Oréal": "OR.PA",
+    "LVMH": "MC.PA",
+    "Michelin": "ML.PA",
+    "Orange": "ORA.PA",
+    "Pernod Ricard": "RI.PA",
+    "Publicis": "PUB.PA",
+    "Renault": "RNO.PA",
+    "Safran": "SAF.PA",
+    "Saint-Gobain": "SGO.PA",
     "Sanofi": "SAN.PA",
     "Schneider Electric": "SU.PA",
-    "Airbus": "AIR.PA",
-    "L'Oréal": "OR.PA",
-    "Safran": "SAF.PA",
-    "Air Liquide": "AI.PA",
-    "EssilorLuxottica": "EL.PA",
+    "Société Générale": "GLE.PA",
+    "Stellantis": "STLAP.PA",
+    "STMicroelectronics": "STMPA.PA",
+    "Teleperformance": "TEP.PA",
+    "Thales": "HO.PA",
+    "TotalEnergies": "TTE.PA",
+    "Unibail-Rodamco-Westfield": "URW.PA",
+    "Veolia": "VIE.PA",
+    "Vinci": "DG.PA",
 }
 
 RSI_ACHAT = 40
@@ -55,12 +85,12 @@ def decision(rsi):
 def analyser(montant):
     cours = charger_cours()
     lignes = []
+    st.session_state["manquantes"] = []
     for nom, code in ACTIONS.items():
-        if code not in cours.columns:
+        if code not in cours.columns or len(cours[code].dropna()) < 200:
+            st.session_state["manquantes"].append(nom)
             continue
         c = cours[code].dropna()
-        if len(c) < 200:
-            continue
         rsi = calcul_rsi(c).iloc[-1]
         momentum = c.iloc[-1] - c.iloc[-11]
         macd, signal = calcul_macd(c)
@@ -86,7 +116,10 @@ def analyser(montant):
                 "Décision": decision(rsi),
             }
         )
-    return pd.DataFrame(lignes)
+    df = pd.DataFrame(lignes)
+    if not df.empty:
+        df = df.sort_values("RSI").reset_index(drop=True)
+    return df
 
 
 def couleur(valeur):
@@ -97,7 +130,7 @@ def couleur(valeur):
     return ""
 
 
-st.title("CAC40 – 10 plus grosses valeurs")
+st.title("CAC40 – 40 valeurs")
 st.caption(f"Acheter si RSI < {RSI_ACHAT} · Vendre si RSI > {RSI_VENTE} · sinon rien faire")
 
 montant = st.number_input(
@@ -126,6 +159,10 @@ if "resultat" in st.session_state:
             noms = df.loc[df["Décision"] == decision_voulue, "Action"].tolist()
             st.write(f"**{titre} :** " + (", ".join(noms) if noms else "aucune"))
 
+        if st.session_state.get("manquantes"):
+            st.warning(
+                "Pas de données pour : " + ", ".join(st.session_state["manquantes"])
+            )
         st.dataframe(
             df.style.map(couleur, subset=["Décision"]),
             use_container_width=True,

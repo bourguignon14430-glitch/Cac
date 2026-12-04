@@ -11,6 +11,23 @@ TICKERS = [
     "STMPA.PA", "TEP.PA", "HO.PA", "TTE.PA", "URW.PA", "VIE.PA", "DG.PA", "WLN.PA",
 ]
 
+NAMES = {
+    "AI.PA": "Air Liquide", "AIR.PA": "Airbus", "ALO.PA": "Alstom", "MT.AS": "ArcelorMittal",
+    "CS.PA": "AXA", "BNP.PA": "BNP Paribas", "EN.PA": "Bouygues", "CAP.PA": "Capgemini",
+    "CA.PA": "Carrefour", "ACA.PA": "Crédit Agricole", "BN.PA": "Danone", "DSY.PA": "Dassault Systèmes",
+    "EDEN.PA": "Edenred", "ENGI.PA": "Engie", "EL.PA": "EssilorLuxottica", "ERF.PA": "Eurofins",
+    "RMS.PA": "Hermès", "KER.PA": "Kering", "OR.PA": "L'Oréal", "LR.PA": "Legrand",
+    "MC.PA": "LVMH", "ML.PA": "Michelin", "ORA.PA": "Orange", "RI.PA": "Pernod Ricard",
+    "PUB.PA": "Publicis", "RNO.PA": "Renault", "SAF.PA": "Safran", "SGO.PA": "Saint-Gobain",
+    "SAN.PA": "Sanofi", "SU.PA": "Schneider Electric", "GLE.PA": "Société Générale",
+    "STLAP.PA": "Stellantis", "STMPA.PA": "STMicroelectronics", "TEP.PA": "Teleperformance",
+    "HO.PA": "Thales", "TTE.PA": "TotalEnergies", "URW.PA": "Unibail-Rodamco-Westfield",
+    "VIE.PA": "Veolia", "DG.PA": "Vinci", "WLN.PA": "Worldline",
+}
+# Les 10 grosses capitalisations (à ajuster dans la barre latérale).
+DEFAULT10 = ["MC.PA", "RMS.PA", "TTE.PA", "SAN.PA", "SU.PA",
+             "AIR.PA", "SAF.PA", "OR.PA", "AI.PA", "EL.PA"]
+
 
 def run_backtest(data, close, ok, n, hold, lookback, target, stop,
                  fee_pct, fee_eur, capital, first):
@@ -66,12 +83,14 @@ def run_backtest(data, close, ok, n, hold, lookback, target, stop,
 
 
 st.set_page_config(page_title="CAC40 v3", layout="wide")
-st.title("CAC40 : sélection tous les 15 jours")
+st.title("Sélection tous les 15 jours")
 st.caption("Outil d'aide à la décision, pas un conseil financier. "
            "Les performances passées ne garantissent rien.")
 
 with st.sidebar:
     st.header("Paramètres")
+    universe = st.multiselect("Valeurs suivies (parmi le CAC40)", TICKERS, default=DEFAULT10,
+                              format_func=lambda t: f"{NAMES[t]} ({t})")
     years = st.slider("Historique testé (ans)", 1, 10, 5)
     n = st.slider("Nombre d'actions", 1, 5, 3)
     hold = st.slider("Durée de détention (jours de bourse)", 5, 40, 10,
@@ -86,13 +105,18 @@ with st.sidebar:
     capital = st.number_input("Capital (€)", 100, 1_000_000, 5000, step=500)
 
 
+if len(universe) < max(n, 2):
+    st.error(f"Choisis au moins {max(n, 2)} valeurs dans la barre latérale.")
+    st.stop()
+
+
 @st.cache_data(ttl=3600, show_spinner="Téléchargement des cours...")
-def load(years):
+def load(years, universe):
     start = (pd.Timestamp.today() - pd.Timedelta(days=int(years * 365 + 330))).strftime("%Y-%m-%d")
-    raw = yf.download(TICKERS, start=start, auto_adjust=True,
+    raw = yf.download(list(universe), start=start, auto_adjust=True,
                       group_by="ticker", progress=False, threads=True)
     data = {}
-    for t in TICKERS:
+    for t in universe:
         if t in raw.columns.get_level_values(0):
             d = raw[t].dropna(how="all")
             if len(d) > 60:
@@ -102,7 +126,7 @@ def load(years):
     return data
 
 
-data = load(years)
+data = load(years, tuple(universe))
 if not data:
     st.error("Aucune donnée reçue de Yahoo Finance. Réessaie plus tard.")
     st.stop()
@@ -110,7 +134,7 @@ if not data:
 close = pd.DataFrame({t: d["Close"] for t, d in data.items()})
 sma = close.rolling(ma_days).mean()
 ok = (close > sma) if use_ma else (close == close)
-missing = [t for t in TICKERS if t not in data]
+missing = [t for t in universe if t not in data]
 if missing:
     st.warning("Sans données (ticker à vérifier) : " + ", ".join(missing))
 
@@ -160,7 +184,7 @@ with tab2:
     bt = run_backtest(data, close, ok, n, hold, lookback, target, stop,
                       fee_pct, fee_eur, capital, first)
     if bt.empty:
-        st.info("Pas assez de données pour le backtest.")
+        st.info("Pas assez de données pour le backtest (essaie plus d'historique ou moins de contraintes).")
     else:
         net = bt["Net %"] / 100
         eq = bt["Capital (€)"] / capital
@@ -183,17 +207,17 @@ with tab2:
                 f"stop {int((issues == 'stop').sum())}, "
                 f"fin de période {int((issues == 'fin').sum())}.")
 
-        # Référence : les 40 valeurs à poids égal, conservées sans rien faire
+        # Référence : les valeurs choisies à poids égal, conservées sans rien faire
         bench = (1 + close.pct_change().mean(axis=1)).cumprod()
         base = bench.iloc[close.index.get_loc(bt["Debut"].iloc[0]) - 1]
         chart = pd.DataFrame({
             "Stratégie (€)": bt["Capital (€)"].values,
-            "Référence : tout le CAC40 conservé (€)": capital * (bench.reindex(bt["Fin"]).values / base),
+            "Référence : valeurs choisies conservées (€)": capital * (bench.reindex(bt["Fin"]).values / base),
         }, index=pd.to_datetime(bt["Fin"]))
         st.line_chart(chart)
         st.caption(f"{periods} périodes de {hold} jours de bourse. Frais par ordre : "
                    f"{fee_eur:.2f} € + {fee_pct * 100:.2f} %. Stop vérifié avant l'objectif en cas de doute. "
-                   "La référence ne tient pas compte des frais ni des dividendes.")
+                   "La référence (les valeurs choisies, à poids égal) ne tient pas compte des frais ni des dividendes.")
         st.dataframe(
             bt.drop(columns=["Issues"]).assign(
                 Debut=lambda x: x["Debut"].dt.date, Fin=lambda x: x["Fin"].dt.date

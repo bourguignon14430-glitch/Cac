@@ -234,6 +234,74 @@ def resume(bt, engage, annees):
     }
 
 
+def etude_rebonds(noms, objectif, horizon, stop_pct, sous_mm200):
+    """Cherche dans le passé les épisodes où le RSI passait sous 40 (et, au choix,
+    sous la moyenne à 200 jours) puis regarde ce que l'action a fait ensuite :
+    entrée à l'ouverture du lendemain, suivi sur `horizon` jours de bourse."""
+    donnees = charger_cours()
+    cours, ouvertures = donnees["Close"], donnees["Open"]
+    classement, episodes = [], []
+    for nom in noms:
+        code = ACTIONS[nom]
+        if code not in cours.columns:
+            continue
+        d = pd.DataFrame({"c": cours[code], "o": ouvertures[code]}).dropna()
+        if len(d) < 260:
+            continue
+        r = calcul_rsi(d["c"])
+        mm = d["c"].rolling(200).mean()
+        vol = d["c"].pct_change().std() * (252 ** 0.5) * 100
+        evts = []
+        i = 200
+        while i < len(d) - 1:
+            if r.iloc[i] < RSI_ACHAT and (not sous_mm200 or d["c"].iloc[i] < mm.iloc[i]):
+                fen = d["c"].iloc[i + 1 : i + 1 + horizon]
+                if len(fen) < horizon:
+                    break  # épisode trop récent pour être jugé
+                entree = d["o"].iloc[i + 1]
+                cible = (fen >= entree * (1 + objectif / 100)).to_numpy()
+                chute = (
+                    (fen <= entree * (1 - stop_pct / 100)).to_numpy()
+                    if stop_pct > 0
+                    else None
+                )
+                jo = int(cible.argmax()) if cible.any() else None
+                js = int(chute.argmax()) if chute is not None and chute.any() else None
+                evts.append(
+                    {
+                        "Action": nom,
+                        "Date du signal": d.index[i].date(),
+                        "RSI": round(r.iloc[i], 1),
+                        "Hausse max (%)": round((fen.max() / entree - 1) * 100, 1),
+                        "Baisse max (%)": round((fen.min() / entree - 1) * 100, 1),
+                        "Objectif atteint": "Oui" if jo is not None else "Non",
+                        "Objectif avant stop": "Oui" if jo is not None and (js is None or jo < js) else "Non",
+                    }
+                )
+                i += horizon  # un seul comptage par épisode
+            else:
+                i += 1
+        if evts:
+            e = pd.DataFrame(evts)
+            classement.append(
+                {
+                    "Action": nom,
+                    "Volatilité annuelle (%)": round(vol),
+                    "Épisodes": len(e),
+                    "Objectif atteint (%)": round((e["Objectif atteint"] == "Oui").mean() * 100),
+                    "Objectif avant stop (%)": round((e["Objectif avant stop"] == "Oui").mean() * 100),
+                    "Hausse max médiane (%)": round(e["Hausse max (%)"].median(), 1),
+                    "Baisse max médiane (%)": round(e["Baisse max (%)"].median(), 1),
+                }
+            )
+            episodes.append(e)
+    cl = pd.DataFrame(classement)
+    if not cl.empty:
+        cl = cl.sort_values("Objectif avant stop (%)", ascending=False).reset_index(drop=True)
+    ep = pd.concat(episodes, ignore_index=True) if episodes else pd.DataFrame()
+    return cl, ep
+
+
 def couleur(valeur):
     if valeur == "ACHETER":
         return "background-color: #1b7f3b; color: white; font-weight: bold"
@@ -396,3 +464,36 @@ if "comparaison_durees" in st.session_state:
         st.info("Aucun trade clôturé avec ces règles.")
     else:
         st.dataframe(comp_d, use_container_width=True, hide_index=True)
+
+
+st.divider()
+st.subheader("Rebonds passés après un RSI < 40")
+st.caption(
+    "Retrouve les épisodes où une action a passé sous un RSI de 40, puis regarde si elle a pris "
+    "le gain voulu dans le délai choisi, avant ou après avoir touché ton stop."
+)
+gain_voulu = st.number_input("Gain recherché (%)", min_value=1.0, max_value=50.0, value=10.0, step=1.0)
+horizon = st.selectbox(
+    "Délai (jours de bourse)", [5, 10, 21, 42], index=2,
+    format_func=lambda j: f"{j} jours" + (" (1 semaine)" if j == 5 else " (1 mois)" if j == 21 else ""),
+)
+sous_mm = st.checkbox("Seulement quand le cours est sous sa moyenne à 200 jours", value=True)
+
+if st.button("Chercher les rebonds passés", use_container_width=True):
+    with st.spinner("Calcul en cours…"):
+        noms = TOP10 if top10 else list(ACTIONS)
+        st.session_state["rebonds"] = etude_rebonds(noms, gain_voulu, horizon, stop_pct, sous_mm)
+
+if "rebonds" in st.session_state:
+    cl, ep = st.session_state["rebonds"]
+    if cl.empty:
+        st.info("Aucun épisode trouvé avec ces réglages.")
+    else:
+        st.caption(
+            "Classement par part d'épisodes où le gain voulu est atteint avant le stop. "
+            "La volatilité mesure l'amplitude des mouvements, dans les deux sens."
+        )
+        st.dataframe(cl, use_container_width=True, hide_index=True)
+        choix = st.selectbox("Voir les épisodes d'une action", cl["Action"].tolist())
+        detail = ep[ep["Action"] == choix].drop(columns="Action")
+        st.dataframe(detail, use_container_width=True, hide_index=True)

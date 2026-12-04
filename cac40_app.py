@@ -11,24 +11,70 @@ TICKERS = [
     "STMPA.PA", "TEP.PA", "HO.PA", "TTE.PA", "URW.PA", "VIE.PA", "DG.PA", "WLN.PA",
 ]
 
-st.set_page_config(page_title="CAC40 hebdo", layout="wide")
-st.title("CAC40 : 3 actions par semaine")
-st.caption("Outil d'aide à la décision, pas un conseil financier. Les performances passées ne garantissent rien.")
+
+def run_backtest(data, close, ok, n, hold, lookback, target, stop, fee, first):
+    """Un trade tous les `hold` jours de bourse. Achat à l'ouverture, stop vérifié
+    avant l'objectif. Les lignes sans signal restent en liquidités."""
+    idx = close.index
+    rows = []
+    i0 = first
+    while i0 + hold <= len(idx):
+        sig = i0 - 1
+        m = (close.iloc[sig] / close.iloc[sig - lookback] - 1).dropna()
+        m = m[ok.iloc[sig].reindex(m.index).fillna(False).astype(bool)]
+        chosen = list(m.nlargest(n).index)
+        days = list(idx[i0:i0 + hold])
+        rets, labels = [], []
+        for t in chosen:
+            d = data[t].reindex(days).dropna(subset=["Open", "High", "Low", "Close"])
+            if d.empty:
+                continue
+            entry = d["Open"].iloc[0]
+            exit_px, how = d["Close"].iloc[-1], "fin"
+            for _, r in d.iterrows():
+                if r["Low"] <= entry * (1 - stop):
+                    exit_px, how = entry * (1 - stop), "stop"
+                    break
+                if r["High"] >= entry * (1 + target):
+                    exit_px, how = entry * (1 + target), "objectif"
+                    break
+            rets.append((exit_px / entry) * (1 - fee) / (1 + fee) - 1)
+            labels.append((t, how))
+        rows.append({
+            "Debut": days[0],
+            "Fin": days[-1],
+            "Actions": ", ".join(f"{t} ({h})" for t, h in labels) if labels else "aucune (liquidités)",
+            "Net %": round(sum(rets) / n * 100, 2),
+            "Ordres": len(labels) * 2,
+            "Issues": [h for _, h in labels],
+        })
+        i0 += hold
+    return pd.DataFrame(rows)
+
+
+st.set_page_config(page_title="CAC40 v2", layout="wide")
+st.title("CAC40 : sélection tous les 15 jours")
+st.caption("Outil d'aide à la décision, pas un conseil financier. "
+           "Les performances passées ne garantissent rien.")
 
 with st.sidebar:
     st.header("Paramètres")
-    years = st.slider("Historique (ans)", 1, 10, 5)
+    years = st.slider("Historique testé (ans)", 1, 10, 5)
     n = st.slider("Nombre d'actions", 1, 5, 3)
+    hold = st.slider("Durée de détention (jours de bourse)", 5, 40, 10,
+                     help="10 jours de bourse = environ 15 jours calendaires")
     lookback = st.slider("Momentum (jours de bourse)", 5, 60, 20)
-    target = st.number_input("Objectif (%)", 1.0, 20.0, 5.0, step=0.5) / 100
-    stop = st.number_input("Stop-loss (%)", 0.5, 20.0, 3.0, step=0.5) / 100
+    use_ma = st.checkbox("Acheter seulement au-dessus de la moyenne mobile", True)
+    ma_days = st.slider("Moyenne mobile (jours)", 50, 250, 200, step=10)
+    target = st.number_input("Objectif (%)", 1.0, 20.0, 3.0, step=0.5) / 100
+    stop = st.number_input("Stop-loss (%)", 0.5, 20.0, 6.0, step=0.5) / 100
     fee = st.number_input("Frais par ordre (%)", 0.0, 2.0, 0.5, step=0.05) / 100
     capital = st.number_input("Capital (€)", 100, 1_000_000, 5000, step=500)
 
-
 @st.cache_data(ttl=3600, show_spinner="Téléchargement des cours...")
 def load(years):
-    raw = yf.download(TICKERS, period=f"{years}y", auto_adjust=True,
+    start = (pd.Timestamp.today() - pd.Timedelta(days=int(years * 365 + 330))).strftime("%Y-%m-%d")
+    raw = yf.download(TICKERS, start=start, auto_adjust=True,
                       group_by="ticker", progress=False, threads=True)
     data = {}
     for t in TICKERS:
@@ -40,95 +86,97 @@ def load(years):
                 data[t] = d
     return data
 
-
 data = load(years)
 if not data:
     st.error("Aucune donnée reçue de Yahoo Finance. Réessaie plus tard.")
     st.stop()
 
 close = pd.DataFrame({t: d["Close"] for t, d in data.items()})
+sma = close.rolling(ma_days).mean()
+ok = (close > sma) if use_ma else (close == close)
 missing = [t for t in TICKERS if t not in data]
 if missing:
     st.warning("Sans données (ticker à vérifier) : " + ", ".join(missing))
 
-tab1, tab2 = st.tabs(["Signal de la semaine", "Backtest"])
+tab1, tab2 = st.tabs(["Signal du moment", "Backtest"])
 
 # ---------- Signal ----------
 with tab1:
     mom = (close.iloc[-1] / close.iloc[-1 - lookback] - 1).dropna()
-    week = close.pct_change(5).iloc[-1]
-    picks = mom.nlargest(n)
-    st.subheader(f"Top {n} (momentum sur {lookback} jours)")
-    rows = []
-    for t in picks.index:
-        px = close[t].iloc[-1]
-        rows.append({
-            "Action": t,
-            "Dernier cours": round(px, 2),
-            "Momentum %": round(picks[t] * 100, 1),
-            "Prix objectif": round(px * (1 + target), 2),
-            "Prix stop": round(px * (1 - stop), 2),
-            "Mise (€)": round(capital / n),
-        })
-    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
-    st.caption("Tu passes les ordres toi-même sur ton PEA. Cours de clôture de la dernière séance.")
+    elig = mom[ok.iloc[-1].reindex(mom.index).fillna(False).astype(bool)]
+    picks = elig.nlargest(n)
+    st.subheader(f"Sélection (top {n} parmi les valeurs éligibles)")
+    if len(picks) == 0:
+        st.info("Aucune valeur ne remplit les conditions : on reste en liquidités.")
+    else:
+        if len(picks) < n:
+            st.info(f"Seulement {len(picks)} valeur(s) éligible(s) : le reste de la mise reste en liquidités.")
+        rows = []
+        for t in picks.index:
+            px = close[t].iloc[-1]
+            rows.append({
+                "Action": t,
+                "Dernier cours": round(px, 2),
+                "Momentum %": round(picks[t] * 100, 1),
+                "Prix objectif": round(px * (1 + target), 2),
+                "Prix stop": round(px * (1 - stop), 2),
+                "Mise (€)": round(capital / n),
+            })
+        st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+        st.caption(f"Garde ces positions jusqu'à l'objectif, le stop, ou {hold} jours de bourse. "
+                   "Tu passes les ordres toi-même sur ton PEA. Cours de la dernière clôture.")
 
-    st.subheader("Classement des 40 valeurs")
+    st.subheader("Classement des valeurs")
     rank = pd.DataFrame({
         "Cours": close.iloc[-1].round(2),
-        "Var. 1 semaine %": (week * 100).round(1),
         f"Momentum {lookback}j %": (mom * 100).round(1),
+        f"Écart à la MM{ma_days} %": ((close.iloc[-1] / sma.iloc[-1] - 1) * 100).round(1),
+        "Éligible": ok.iloc[-1].map({True: "oui", False: "non"}),
     }).sort_values(f"Momentum {lookback}j %", ascending=False)
     st.dataframe(rank, use_container_width=True)
 
 # ---------- Backtest ----------
 with tab2:
-    idx = close.index
-    result = []
-    for _, g in idx.to_series().groupby(idx.to_period("W")):
-        days = list(g.index)
-        i0 = idx.get_loc(days[0])
-        if i0 <= lookback:
-            continue
-        m = (close.iloc[i0 - 1] / close.iloc[i0 - 1 - lookback] - 1).dropna()
-        chosen = m.nlargest(n).index
-        rets, labels = [], []
-        for t in chosen:
-            d = data[t].reindex(days).dropna(subset=["Open", "High", "Low", "Close"])
-            if d.empty:
-                continue
-            entry = d["Open"].iloc[0]
-            exit_px, how = d["Close"].iloc[-1], "vendredi"
-            for _, r in d.iterrows():
-                if r["Low"] <= entry * (1 - stop):
-                    exit_px, how = entry * (1 - stop), "stop"
-                    break
-                if r["High"] >= entry * (1 + target):
-                    exit_px, how = entry * (1 + target), "objectif"
-                    break
-            rets.append((exit_px / entry) * (1 - fee) / (1 + fee) - 1)
-            labels.append(f"{t} ({how})")
-        if rets:
-            result.append({"Semaine": days[0].date(), "Actions": ", ".join(labels),
-                           "Net %": round(sum(rets) / len(rets) * 100, 2)})
-
-    if not result:
+    first = (ma_days if use_ma else 0)
+    first = max(first, lookback) + 1
+    bt = run_backtest(data, close, ok, n, hold, lookback, target, stop, fee, first)
+    if bt.empty:
         st.info("Pas assez de données pour le backtest.")
     else:
-        bt = pd.DataFrame(result)
         net = bt["Net %"] / 100
         eq = (1 + net).cumprod()
         dd = (eq / eq.cummax() - 1).min()
-        weeks = len(bt)
+        periods = len(bt)
+        ann = eq.iloc[-1] ** (252 / (hold * periods)) - 1
+        issues = pd.Series([h for lst in bt["Issues"] for h in lst])
+
         c1, c2, c3 = st.columns(3)
         c1.metric("Résultat total", f"{(eq.iloc[-1] - 1) * 100:.0f} %")
         c2.metric("Capital final", f"{capital * eq.iloc[-1]:,.0f} €")
-        c3.metric("Pire baisse", f"{dd * 100:.0f} %")
+        c3.metric("Par an (moyenne)", f"{ann * 100:.1f} %")
         c4, c5, c6 = st.columns(3)
-        c4.metric("Gain moyen / semaine", f"{net.mean() * 100:.2f} %")
-        c5.metric("Semaines gagnantes", f"{(net > 0).mean() * 100:.0f} %")
-        c6.metric(f"Semaines >= +{target * 100:.0f} %", f"{(net >= target).mean() * 100:.0f} %")
-        st.line_chart(pd.Series(capital * eq.values, index=pd.to_datetime(bt["Semaine"]), name="Capital (€)"))
-        st.caption(f"{weeks} semaines testées, frais {fee * 100:.2f} % par ordre inclus "
-                   "(achat + vente), stop vérifié avant l'objectif en cas de doute.")
-        st.dataframe(bt.iloc[::-1], hide_index=True, use_container_width=True)
+        c4.metric("Pire baisse", f"{dd * 100:.0f} %")
+        c5.metric("Périodes gagnantes", f"{(net > 0).mean() * 100:.0f} %")
+        c6.metric("Ordres passés", f"{int(bt['Ordres'].sum())}")
+        if len(issues):
+            st.caption(
+                f"Sorties : objectif {int((issues == 'objectif').sum())}, "
+                f"stop {int((issues == 'stop').sum())}, "
+                f"fin de période {int((issues == 'fin').sum())}.")
+
+        # Référence : les 40 valeurs à poids égal, conservées sans rien faire
+        bench = (1 + close.pct_change().mean(axis=1)).cumprod()
+        base = bench.iloc[close.index.get_loc(bt["Debut"].iloc[0]) - 1]
+        chart = pd.DataFrame({
+            "Stratégie (€)": capital * eq.values,
+            "Référence : tout le CAC40 conservé (€)": capital * (bench.reindex(bt["Fin"]).values / base),
+        }, index=pd.to_datetime(bt["Fin"]))
+        st.line_chart(chart)
+        st.caption(f"{periods} périodes de {hold} jours de bourse, frais {fee * 100:.2f} % par ordre "
+                   "(achat et vente) inclus. Stop vérifié avant l'objectif en cas de doute. "
+                   "La référence ne tient pas compte des frais ni des dividendes.")
+        st.dataframe(
+            bt.drop(columns=["Issues"]).assign(
+                Debut=lambda x: x["Debut"].dt.date, Fin=lambda x: x["Fin"].dt.date
+            ).iloc[::-1],
+            hide_index=True, use_container_width=True)

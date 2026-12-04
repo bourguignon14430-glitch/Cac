@@ -87,7 +87,7 @@ def decision(rsi):
     return "RIEN FAIRE"
 
 
-def analyser(montant):
+def analyser(montant, objectif_pct, stop_pct):
     cours = charger_cours()["Close"]
     lignes = []
     manquantes = []
@@ -114,6 +114,8 @@ def analyser(montant):
                 "Vs moy. 200j": "Au-dessus" if prix > mm200 else "En dessous",
                 "Quantité": quantite,
                 "Revente mini (€)": seuil,
+                "Objectif (€)": round(prix * (1 + objectif_pct / 100), 2) if objectif_pct > 0 else None,
+                "Stop (€)": round(prix * (1 - stop_pct / 100), 2) if stop_pct > 0 else None,
                 "Décision": decision(rsi),
             }
         )
@@ -137,11 +139,12 @@ def clore(nom, pos, date_sortie, prix_sortie, motif):
     }
 
 
-def backtest(montant, capital, stop_pct, noms):
+def backtest(montant, capital, stop_pct, objectif_pct, noms):
     """Portefeuille limité à capital // montant positions en même temps.
     Achat à l'ouverture du lendemain d'un RSI < 40 (RSI le plus bas d'abord si
-    plus de signaux que de places), vente à l'ouverture du lendemain d'un
-    RSI > 70 ou d'une clôture sous le stop. Frais fixes par ordre."""
+    plus de signaux que de places), vente à l'ouverture du lendemain d'une
+    clôture sous le stop, d'une clôture à +objectif % ou d'un RSI > 70.
+    Frais fixes par ordre."""
     donnees = charger_cours()
     cours, ouvertures = donnees["Close"], donnees["Open"]
     noms = [n for n in noms if ACTIONS[n] in cours.columns]
@@ -164,6 +167,8 @@ def backtest(montant, capital, stop_pct, noms):
             motif = None
             if stop_pct > 0 and not pd.isna(cl) and cl <= pos["prix"] * (1 - stop_pct / 100):
                 motif = "Stop"
+            elif objectif_pct > 0 and not pd.isna(cl) and cl >= pos["prix"] * (1 + objectif_pct / 100):
+                motif = "Objectif"
             elif not pd.isna(rs) and rs > RSI_VENTE:
                 motif = "RSI > 70"
             if motif:
@@ -208,6 +213,23 @@ def backtest(montant, capital, stop_pct, noms):
     return df, max_pos, achat_garde, annees
 
 
+def resume(bt, engage, annees):
+    clos = bt[bt["Motif"] != "En cours"]
+    if clos.empty:
+        return None
+    total = clos["Gain (€)"].sum()
+    return {
+        "Trades": len(clos),
+        "Gain net (€)": round(total),
+        "Rendement / an (%)": round(total / engage / annees * 100, 1),
+        "Gagnants (%)": round((clos["Gain (€)"] > 0).mean() * 100),
+        "Durée moy. (j)": round(clos["Durée (j)"].mean()),
+        "Sorties objectif (%)": round((clos["Motif"] == "Objectif").mean() * 100),
+        "Sorties stop (%)": round((clos["Motif"] == "Stop").mean() * 100),
+        "Frais (€)": round(len(clos) * 2 * FRAIS_ORDRE),
+    }
+
+
 def couleur(valeur):
     if valeur == "ACHETER":
         return "background-color: #1b7f3b; color: white; font-weight: bold"
@@ -221,6 +243,14 @@ st.caption(f"Acheter si RSI < {RSI_ACHAT} · Vendre si RSI > {RSI_VENTE} · sino
 
 montant = st.number_input("Montant par action (€)", min_value=100, value=700, step=100)
 capital = st.number_input("Capital maximum mobilisé en même temps (€)", min_value=100, value=5000, step=500)
+objectif_pct = st.number_input(
+    "Objectif de vente (%) : vente dès que la clôture atteint le prix d'achat + ce %. 0 = pas d'objectif",
+    min_value=0.0, max_value=30.0, value=5.0, step=0.5,
+)
+stop_pct = st.number_input(
+    "Stop (%) : vente si la clôture passe sous le prix d'achat − ce %. 0 = pas de stop",
+    min_value=0.0, max_value=30.0, value=6.0, step=1.0,
+)
 max_pos = max(int(capital // montant), 1)
 frais_ar = 2 * FRAIS_ORDRE
 st.caption(
@@ -231,7 +261,7 @@ st.caption(
 )
 
 if st.button("Voir les positions à prendre", type="primary", use_container_width=True):
-    st.session_state["resultat"] = analyser(montant)
+    st.session_state["resultat"] = analyser(montant, objectif_pct, stop_pct)
 
 if "resultat" in st.session_state:
     df, manquantes = st.session_state["resultat"]
@@ -255,16 +285,12 @@ if "resultat" in st.session_state:
 
 st.divider()
 st.subheader("Backtest sur 5 ans")
-stop_pct = st.number_input(
-    "Stop (%) : vente si la clôture passe sous le prix d'achat − ce %. 0 = pas de stop",
-    min_value=0.0, max_value=30.0, value=6.0, step=1.0,
-)
 top10 = st.checkbox("Limiter aux 10 plus grosses capitalisations")
 
 if st.button("Lancer le backtest", use_container_width=True):
     with st.spinner("Calcul en cours…"):
         noms = TOP10 if top10 else list(ACTIONS)
-        st.session_state["backtest"] = backtest(montant, capital, stop_pct, noms)
+        st.session_state["backtest"] = backtest(montant, capital, stop_pct, objectif_pct, noms)
         st.session_state["bt_capital"] = max_pos * montant
 
 if "backtest" in st.session_state:
@@ -287,7 +313,9 @@ if "backtest" in st.session_state:
             c1.metric("Trades gagnants", f"{(clos['Gain (€)'] > 0).mean() * 100:.0f} %")
             c2.metric("Gain moyen / trade", f"{clos['Gain (%)'].mean():.2f} %")
             c1.metric("Durée moyenne", f"{clos['Durée (j)'].mean():.0f} jours")
-            c2.metric("Sorties au stop", f"{(clos['Motif'] == 'Stop').mean() * 100:.0f} %")
+            c2.metric("Sorties à l'objectif", f"{(clos['Motif'] == 'Objectif').mean() * 100:.0f} %")
+            c1.metric("Sorties au stop", f"{(clos['Motif'] == 'Stop').mean() * 100:.0f} %")
+            c2.metric("Sorties RSI > 70", f"{(clos['Motif'] == 'RSI > 70').mean() * 100:.0f} %")
             c1.metric("Meilleur trade", f"{clos['Gain (%)'].max():.1f} %")
             c2.metric("Pire trade", f"{clos['Gain (%)'].min():.1f} %")
             if achat_garde is not None:
@@ -305,3 +333,24 @@ if "backtest" in st.session_state:
         with st.expander("Voir tous les trades"):
             st.dataframe(bt, use_container_width=True, hide_index=True)
         st.caption("Test sur le passé : il ne garantit pas les résultats futurs.")
+
+
+st.subheader("Comparer plusieurs objectifs")
+st.caption("Même stop, mêmes montants : seul l'objectif de vente change (0 % = aucun objectif).")
+if st.button("Comparer les objectifs 0 / 4 / 5 / 6 %", use_container_width=True):
+    with st.spinner("Calcul en cours…"):
+        noms = TOP10 if top10 else list(ACTIONS)
+        lignes = []
+        for obj in [0, 4, 5, 6]:
+            bt_c, mp, _, an = backtest(montant, capital, stop_pct, obj, noms)
+            res = resume(bt_c, mp * montant, an) if not bt_c.empty else None
+            if res:
+                lignes.append({"Objectif (%)": obj, **res})
+        st.session_state["comparaison"] = pd.DataFrame(lignes)
+
+if "comparaison" in st.session_state:
+    comp = st.session_state["comparaison"]
+    if comp.empty:
+        st.info("Aucun trade clôturé avec ces règles.")
+    else:
+        st.dataframe(comp, use_container_width=True, hide_index=True)

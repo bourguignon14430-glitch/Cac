@@ -56,10 +56,12 @@ TOP10 = [
 
 RSI_ACHAT = 40
 RSI_VENTE = 70
+RSI_PERIODE = 14
 FRAIS_ORDRE = 1.90  # frais fixes par ordre (achat ou vente), en euros
 
 
-def calcul_rsi(cours, n=14):
+def calcul_rsi(cours, n=None):
+    n = n or RSI_PERIODE
     delta = cours.diff()
     hausses = delta.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
     baisses = (-delta.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
@@ -171,7 +173,7 @@ def backtest(montant, capital, stop_pct, objectif_pct, duree_max, noms):
             elif objectif_pct > 0 and not pd.isna(cl) and cl >= pos["prix"] * (1 + objectif_pct / 100):
                 motif = "Objectif"
             elif not pd.isna(rs) and rs > RSI_VENTE:
-                motif = "RSI > 70"
+                motif = "RSI vente"
             elif duree_max > 0 and (i + 1 - pos["idx"]) >= duree_max:
                 motif = "Durée max"
             if motif:
@@ -311,8 +313,6 @@ def couleur(valeur):
 
 
 st.title("CAC40 – 40 valeurs")
-st.caption(f"Acheter si RSI < {RSI_ACHAT} · Vendre si RSI > {RSI_VENTE} · sinon rien faire")
-
 montant = st.number_input("Montant par action (€)", min_value=100, value=700, step=100)
 capital = st.number_input("Capital maximum mobilisé en même temps (€)", min_value=100, value=5000, step=500)
 objectif_pct = st.number_input(
@@ -328,6 +328,31 @@ duree_max = st.number_input(
     "5 = 1 semaine, 21 = 1 mois. 0 = pas de limite",
     min_value=0, max_value=250, value=0, step=1,
 )
+RSI_ACHAT = st.number_input(
+    "RSI : seuil d'achat (achat si le RSI passe sous ce niveau)",
+    min_value=5.0, max_value=60.0, value=float(RSI_ACHAT), step=1.0,
+)
+RSI_VENTE = st.number_input(
+    "RSI : seuil de vente (vente si le RSI passe au-dessus de ce niveau)",
+    min_value=40.0, max_value=95.0, value=float(RSI_VENTE), step=1.0,
+)
+RSI_PERIODE = st.number_input(
+    "RSI : période (jours de bourse)", min_value=2, max_value=50, value=int(RSI_PERIODE), step=1,
+)
+if RSI_ACHAT >= RSI_VENTE:
+    st.error("Le seuil d'achat doit être inférieur au seuil de vente.")
+    st.stop()
+st.caption(
+    f"Acheter si RSI({RSI_PERIODE}) < {RSI_ACHAT:g} · Vendre si RSI > {RSI_VENTE:g} · sinon rien faire"
+)
+
+# Les résultats affichés sont effacés quand un réglage change
+reglages = (RSI_ACHAT, RSI_VENTE, RSI_PERIODE, montant, capital, objectif_pct, stop_pct, duree_max)
+if st.session_state.get("reglages") != reglages:
+    for cle in ["resultat", "backtest", "comparaison", "comparaison_durees", "rebonds"]:
+        st.session_state.pop(cle, None)
+    st.session_state["reglages"] = reglages
+
 max_pos = max(int(capital // montant), 1)
 frais_ar = 2 * FRAIS_ORDRE
 st.caption(
@@ -392,7 +417,7 @@ if "backtest" in st.session_state:
             c1.metric("Durée moyenne", f"{clos['Durée (j)'].mean():.0f} jours")
             c2.metric("Sorties à l'objectif", f"{(clos['Motif'] == 'Objectif').mean() * 100:.0f} %")
             c1.metric("Sorties au stop", f"{(clos['Motif'] == 'Stop').mean() * 100:.0f} %")
-            c2.metric("Sorties RSI > 70", f"{(clos['Motif'] == 'RSI > 70').mean() * 100:.0f} %")
+            c2.metric(f"Sorties RSI > {RSI_VENTE}", f"{(clos['Motif'] == 'RSI vente').mean() * 100:.0f} %")
             c1.metric("Sorties durée max", f"{(clos['Motif'] == 'Durée max').mean() * 100:.0f} %")
             c2.metric("Meilleur trade", f"{clos['Gain (%)'].max():.1f} %")
             c1.metric("Pire trade", f"{clos['Gain (%)'].min():.1f} %")
@@ -437,7 +462,7 @@ if "comparaison" in st.session_state:
 st.subheader("Comparer les durées de détention")
 st.caption(
     "Avec ton stop actuel puis sans stop, pour une vente systématique après "
-    "aucune limite / 1 semaine / 2 semaines / 1 mois. L'objectif de vente et le RSI > 70 restent actifs."
+    f"aucune limite / 1 semaine / 2 semaines / 1 mois. L'objectif de vente et le RSI > {RSI_VENTE} restent actifs."
 )
 if st.button("Comparer les durées 0 / 5 / 10 / 21 jours", use_container_width=True):
     with st.spinner("Calcul en cours…"):
@@ -467,9 +492,9 @@ if "comparaison_durees" in st.session_state:
 
 
 st.divider()
-st.subheader("Rebonds passés après un RSI < 40")
+st.subheader(f"Rebonds passés après un RSI < {RSI_ACHAT}")
 st.caption(
-    "Retrouve les épisodes où une action a passé sous un RSI de 40, puis regarde si elle a pris "
+    f"Retrouve les épisodes où une action a passé sous un RSI de {RSI_ACHAT}, puis regarde si elle a pris "
     "le gain voulu dans le délai choisi, avant ou après avoir touché ton stop."
 )
 gain_voulu = st.number_input("Gain recherché (%)", min_value=1.0, max_value=50.0, value=10.0, step=1.0)
